@@ -1,8 +1,9 @@
 
 import os
 import re
+import asyncio
 import logging
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 import feedparser
@@ -16,33 +17,136 @@ from telegram.ext import (
     filters,
 )
 
+# ---------------- НАСТРОЙКИ ----------------
+
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
-)
-
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; NewsCheckBot/2.0)"
+    "User-Agent": "Mozilla/5.0 (compatible; NewsCheck/2.0)"
 }
 
-STOPWORDS = set("""
-это этот эта эти его её они оно для при или что как так уже еще ещё
-также который которая которые были было будет будут может могут
-своей свой свои после перед между через над под без есть нет всего
-очень более менее срочно сенсация сенсационное сенсационный шок
-шокирующий невероятный скандал эксперт эксперты подробности сообщает
-сообщили заявил заявили утверждают якобы ученые учёные люди человек
-новый новая новое российских российский российская
-""".split())
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
 
+# Домены известных информационных и официальных источников.
+# Это ориентир для предварительной оценки, а не гарантия достоверности.
+TRUSTED_DOMAINS = {
+    "reuters.com",
+    "apnews.com",
+    "bbc.com",
+    "bbc.co.uk",
+    "dw.com",
+    "france24.com",
+    "theguardian.com",
+    "nasa.gov",
+    "esa.int",
+    "who.int",
+    "un.org",
+    "gov.uk",
+    "interfax.ru",
+    "tass.ru",
+    "rbc.ru",
+    "kommersant.ru",
+    "vedomosti.ru",
+    "fontanka.ru",
+    "ria.ru",
+}
+
+STOP_WORDS = {
+    "это", "как", "что", "для", "при", "или", "его", "её",
+    "они", "она", "оно", "они", "так", "уже", "ещё", "нет",
+    "да", "был", "была", "были", "будет", "будут", "стал",
+    "стала", "стали", "который", "которая", "которые",
+    "этот", "эта", "эти", "того", "также", "после",
+    "перед", "между", "через", "всего", "может", "могут",
+    "сообщает", "сообщили", "заявил", "заявила",
+    "рассказал", "рассказала", "стало", "стало известно",
+    "сегодня", "вчера", "завтра", "год", "года", "году",
+    "лет", "тысяч", "миллионов", "человек",
+    "по", "на", "в", "во", "из", "от", "до", "за",
+    "с", "со", "к", "ко", "о", "об", "и", "а", "но",
+    "не", "ни", "же", "ли", "бы", "то", "мы", "вы",
+    "я", "он", "их", "им", "мне", "нас", "вас",
+}
+
+SUSPICIOUS_WORDS = {
+    "сенсация", "сенсационный", "шок", "шокирующий",
+    "срочно", "невероятно", "шокирующая", "скандал",
+    "тайно", "скрывают", "шокирующие", "сенсационно",
+}
+
+# ---------------- ПОДГОТОВКА ТЕКСТА ----------------
+
+def normalize_word(word):
+    word = word.lower()
+
+    # Простая нормализация окончаний русских слов.
+    # Это не полноценный морфологический анализ.
+    suffixes = (
+        "иями", "ями", "ами", "ого", "ему", "ому",
+        "ыми", "ими", "ая", "яя", "ое", "ее",
+        "ые", "ие", "ый", "ий", "ой", "ей",
+        "ов", "ев", "ам", "ям", "ах", "ях",
+        "ом", "ем", "ую", "юю", "а", "я",
+        "ы", "и", "у", "ю", "е", "о",
+    )
+
+    for suffix in suffixes:
+        if len(word) > len(suffix) + 3 and word.endswith(suffix):
+            return word[:-len(suffix)]
+
+    return word
+
+
+def get_words(text):
+    words = re.findall(r"[а-яёa-z0-9]+", text.lower())
+
+    result = set()
+
+    for word in words:
+        if word in STOP_WORDS:
+            continue
+
+        if len(word) < 2:
+            continue
+
+        result.add(normalize_word(word))
+
+    return result
+
+
+def make_search_queries(text):
+    words = get_words(text)
+
+    if not words:
+        return []
+
+    # Первый запрос — исходное сообщение.
+    exact_query = '"' + text[:160].replace('"', "") + '"'
+
+    # Второй запрос — содержательные слова.
+    important_words = list(words)[:8]
+    main_query = " ".join(important_words)
+
+    queries = [exact_query]
+
+    if main_query:
+        queries.append(main_query)
+
+    return queries
+
+
+# ---------------- ПОЛУЧЕНИЕ ТЕКСТА ПО ССЫЛКЕ ----------------
 
 def extract_url(text):
     match = re.search(r"https?://\S+", text)
-    if match:
-        return match.group(0).rstrip(".,!?)\"]'")
-    return None
+
+    if not match:
+        return None
+
+    return match.group(0).rstrip(".,!?)\"]}")
 
 
 def get_page_text(url):
@@ -50,293 +154,348 @@ def get_page_text(url):
         response = requests.get(
             url,
             headers=HEADERS,
-            timeout=15
+            timeout=12,
         )
+
         response.raise_for_status()
 
         soup = BeautifulSoup(response.text, "html.parser")
 
-        for tag in soup([
-            "script", "style", "noscript",
-            "header", "footer", "nav"
+        for element in soup([
+            "script", "style", "nav", "footer",
+            "header", "aside", "noscript"
         ]):
-            tag.decompose()
+            element.decompose()
 
         title = soup.title.get_text(" ", strip=True) if soup.title else ""
-        body = " ".join(soup.stripped_strings)
 
-        return (title + "\n" + body)[:12000]
+        paragraphs = [
+            p.get_text(" ", strip=True)
+            for p in soup.find_all("p")
+        ]
+
+        content = " ".join(paragraphs)
+
+        return (title + " " + content)[:7000]
 
     except Exception as error:
-        logging.warning("Ошибка открытия страницы: %s", error)
+        logging.warning("Не удалось открыть ссылку: %s", error)
         return None
 
 
-def tokenize(text):
-    words = re.findall(
-        r"[А-Яа-яЁёA-Za-z0-9]{4,}",
-        text.lower()
-    )
+# ---------------- ПОИСК ПУБЛИКАЦИЙ ----------------
 
-    return [
-        word for word in words
-        if word not in STOPWORDS and not word.isdigit()
-    ]
-
-
-def analyze_text(text, url=None):
-    findings = []
-    lower = text.lower()
-
-    sensational = [
-        "шок",
-        "срочно",
-        "сенсация",
-        "сенсационн",
-        "шокирующ",
-        "это скрывают",
-        "немедленно распространяйте"
-    ]
-
-    categorical = [
-        "100%",
-        "точно известно",
-        "все знают",
-        "без сомнения",
-        "доказано"
-    ]
-
-    if any(word in lower for word in sensational):
-        findings.append(
-            "Обнаружены эмоциональные или сенсационные формулировки."
-        )
-
-    if any(word in lower for word in categorical):
-        findings.append(
-            "Обнаружены категоричные утверждения."
-        )
-
-    if not re.search(
-        r"\b(20\d{2}|вчера|сегодня|январ|феврал|март|апрел|ма[йя]|июн|июл|август|сентябр|октябр|ноябр|декабр)\b",
-        lower
-    ):
-        findings.append(
-            "Не обнаружена явная дата или временная привязка."
-        )
-
-    source_words = [
-        "сообщает", "заявил", "по данным",
-        "источник", "пресс-служб", "опубликовал"
-    ]
-
-    if not any(word in lower for word in source_words):
-        findings.append(
-            "Не найдено явное указание на источник информации."
-        )
-
-    if len(text.split()) < 35:
-        findings.append(
-            "Текст короткий: контекста может быть недостаточно."
-        )
-
-    if url:
-        host = urlparse(url).netloc.lower().replace("www.", "")
-        if host in ["t.me", "bit.ly", "tinyurl.com"]:
-            findings.append(
-                "Ссылка ведёт на платформу или сокращатель."
-            )
-
-    return findings
-
-
-def build_search_query(text):
-    words = tokenize(text[:5000])
-
-    if not words:
+def get_domain(url):
+    try:
+        return urlparse(url).netloc.lower().replace("www.", "")
+    except Exception:
         return ""
 
-    frequencies = {}
 
-    for word in words:
-        frequencies[word] = frequencies.get(word, 0) + 1
-
-    ranked = sorted(
-        frequencies,
-        key=lambda word: (-frequencies[word], -len(word), word)
+def is_trusted_domain(domain):
+    return any(
+        domain == trusted or domain.endswith("." + trusted)
+        for trusted in TRUSTED_DOMAINS
     )
 
-    return " ".join(ranked[:5])
 
-
-def search_similar(text):
-    query = build_search_query(text)
-
-    if not query:
-        return []
-
-    rss_url = (
+def search_google_news(query):
+    url = (
         "https://news.google.com/rss/search?q="
-        + requests.utils.quote(query)
+        + quote(query)
         + "&hl=ru&gl=RU&ceid=RU:ru"
     )
 
     try:
-        feed = feedparser.parse(rss_url)
-
-        query_words = set(tokenize(query))
-        results = []
-        seen = set()
-
-        for entry in feed.entries[:25]:
-            title = entry.get("title", "Без заголовка")
-            link = entry.get("link", "")
-
-            title_words = set(tokenize(title))
-
-            if not title_words or not query_words:
-                continue
-
-            overlap = len(query_words & title_words)
-            relevance = overlap / len(query_words)
-
-            # Отбрасываем слабые совпадения.
-            if relevance < 0.4:
-                continue
-
-            if title.lower() in seen:
-                continue
-
-            seen.add(title.lower())
-
-            results.append({
-                "title": title,
-                "link": link,
-                "relevance": relevance
-            })
-
-        results.sort(
-            key=lambda item: item["relevance"],
-            reverse=True
+        response = requests.get(
+            url,
+            headers=HEADERS,
+            timeout=15,
         )
 
-        return results[:5]
+        response.raise_for_status()
+
+        feed = feedparser.parse(response.content)
+
+        return feed.entries
 
     except Exception as error:
         logging.warning("Ошибка поиска: %s", error)
         return []
 
 
+def find_relevant_news(text):
+    queries = make_search_queries(text)
+
+    if not queries:
+        return []
+
+    original_words = get_words(text)
+
+    results = {}
+
+    for query in queries:
+        entries = search_google_news(query)
+
+        for entry in entries:
+            title = entry.get("title", "")
+            link = entry.get("link", "")
+
+            if not title or not link:
+                continue
+
+            title_words = get_words(title)
+
+            matched = original_words.intersection(title_words)
+
+            if len(matched) < 2:
+                continue
+
+            relevance = len(matched) / max(len(original_words), 1)
+
+            # Не показываем слабые совпадения.
+            if relevance < 0.30:
+                continue
+
+            source = entry.get("source", {})
+            publisher = source.get("title", "Источник не указан")
+            source_url = source.get("href", "")
+            domain = get_domain(source_url or link)
+
+            results[link] = {
+                "title": title,
+                "link": link,
+                "publisher": publisher,
+                "domain": domain,
+                "trusted": is_trusted_domain(domain),
+                "relevance": relevance,
+                "published": entry.get("published", ""),
+            }
+
+    sorted_results = sorted(
+        results.values(),
+        key=lambda item: (
+            item["trusted"],
+            item["relevance"],
+        ),
+        reverse=True,
+    )
+
+    return sorted_results[:5]
+
+
+# ---------------- АНАЛИЗ ----------------
+
+def analyze_text(text, results):
+    words = get_words(text)
+
+    warnings = []
+
+    suspicious = [
+        word for word in SUSPICIOUS_WORDS
+        if word in text.lower()
+    ]
+
+    if suspicious:
+        warnings.append(
+            "Обнаружены эмоциональные или сенсационные формулировки."
+        )
+
+    if len(words) < 4:
+        warnings.append(
+            "Сообщение короткое: для полноценной проверки "
+            "может не хватать контекста."
+        )
+
+    trusted_sources = {
+        item["domain"]
+        for item in results
+        if item["trusted"] and item["domain"]
+    }
+
+    all_sources = {
+        item["domain"]
+        for item in results
+        if item["domain"]
+    }
+
+    if len(trusted_sources) >= 2:
+        status = "Скорее всего, достоверно"
+        explanation = (
+            "Найдены релевантные публикации как минимум "
+            "из двух разных известных источников. "
+            "Это предварительное подтверждение, а не гарантия истины."
+        )
+
+    elif len(trusted_sources) == 1:
+        status = "Найдены заслуживающие внимания источники"
+        explanation = (
+            "Обнаружена релевантная публикация на известном ресурсе. "
+            "Для более уверенного вывода нужны дополнительные подтверждения."
+        )
+
+    elif len(all_sources) >= 2:
+        status = "Есть похожие публикации, но подтверждений недостаточно"
+        explanation = (
+            "Найдены публикации, однако их надёжность "
+            "не удалось уверенно установить."
+        )
+
+    else:
+        status = "Недостаточно данных"
+        explanation = (
+            "Подходящих публикаций для предварительного подтверждения "
+            "не найдено."
+        )
+
+    return status, explanation, warnings
+
+
+# ---------------- ФОРМИРОВАНИЕ ОТВЕТА ----------------
+
+def build_answer(text, results):
+    status, explanation, warnings = analyze_text(text, results)
+
+    answer = (
+        "🔎 <b>NewsCheck — результат проверки</b>\n\n"
+        f"📊 <b>Предварительная оценка:</b>\n"
+        f"<b>{status}</b>\n\n"
+        f"{explanation}\n"
+    )
+
+    if warnings:
+        answer += "\n⚠️ <b>Замечания:</b>\n"
+
+        for warning in warnings:
+            answer += f"• {warning}\n"
+
+    if results:
+        answer += "\n📰 <b>Найденные публикации:</b>\n"
+
+        for index, item in enumerate(results, start=1):
+            publisher = item["publisher"]
+            title = item["title"]
+            link = item["link"]
+
+            answer += (
+                f"\n{index}. <b>{publisher}</b>\n"
+                f"{title}\n"
+                f'<a href="{link}">Открыть публикацию</a>\n'
+            )
+
+    else:
+        answer += (
+            "\n📰 Подходящих публикаций не найдено. "
+            "Это не означает, что сообщение ложное."
+        )
+
+    answer += (
+        "\n\n<i>Важно: NewsCheck выполняет автоматический "
+        "предварительный анализ. Он не гарантирует достоверность "
+        "и не заменяет проверку первоисточников.</i>"
+    )
+
+    return answer
+
+
+# ---------------- TELEGRAM ----------------
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Привет! Я NewsCheck.\n\n"
-        "Отправь мне текст новости или ссылку на публикацию.\n\n"
-        "Я проверю некоторые признаки текста и попробую "
-        "найти похожие публикации в интернете.\n\n"
-        "Важно: я не определяю окончательно, правдива новость или нет."
+        "🔎 <b>NewsCheck</b>\n\n"
+        "Отправь мне новость или ссылку на публикацию.\n\n"
+        "Я выполню предварительный анализ, поищу "
+        "похожие материалы и покажу найденные источники.\n\n"
+        "Важно: бот не выносит окончательный вердикт "
+        "о правдивости информации.",
+        parse_mode="HTML",
     )
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Отправь текст новости или ссылку на неё.\n"
-        "Команда /start — инструкция."
+        "Как пользоваться NewsCheck:\n\n"
+        "1. Отправь текст новости.\n"
+        "2. Или отправь ссылку на публикацию.\n"
+        "3. Дождись результатов поиска.\n\n"
+        "Бот покажет предварительную оценку и найденные материалы.",
     )
 
 
 async def handle_message(
     update: Update,
-    context: ContextTypes.DEFAULT_TYPE
+    context: ContextTypes.DEFAULT_TYPE,
 ):
-    raw = (update.message.text or "").strip()
-
-    if not raw:
+    if not update.message or not update.message.text:
         return
 
-    url = extract_url(raw)
+    text = update.message.text.strip()
+
+    if len(text) < 10:
+        await update.message.reply_text(
+            "Сообщение слишком короткое. Отправь более полный текст новости."
+        )
+        return
+
+    if len(text) > 5000:
+        await update.message.reply_text(
+            "Сообщение слишком длинное. Максимум — 5000 символов."
+        )
+        return
+
+    status_message = await update.message.reply_text(
+        "🔎 Анализирую сообщение и ищу публикации..."
+    )
+
+    url = extract_url(text)
 
     if url:
-        page_text = get_page_text(url)
-        text = page_text if page_text else raw
+        page_text = await asyncio.to_thread(get_page_text, url)
+
+        if page_text and len(page_text.strip()) > 50:
+            text_for_search = page_text
+        else:
+            text_for_search = text
     else:
-        text = raw
+        text_for_search = text
 
-    findings = analyze_text(text, url)
-    results = search_similar(text)
+    results = await asyncio.to_thread(
+        find_relevant_news,
+        text_for_search,
+    )
 
-    if len(findings) >= 4:
-        risk = "Много признаков, требующих проверки"
-    elif len(findings) >= 2:
-        risk = "Есть признаки, требующие внимания"
-    else:
-        risk = "Мало обнаруженных предупреждающих признаков"
+    answer = build_answer(text_for_search, results)
 
-    lines = [
-        "🔎 NewsCheck — предварительный анализ",
-        "",
-        f"Оценка: {risk}",
-        "",
-        "Замечания:"
-    ]
-
-    if findings:
-        for finding in findings:
-            lines.append("• " + finding)
-    else:
-        lines.append(
-            "• Явных предупреждающих признаков не обнаружено."
-        )
-
-    lines.extend(["", "Похожие публикации:"])
-
-    if results:
-        for item in results:
-            lines.append(
-                f"• {item['title']}\n{item['link']}"
-            )
-    else:
-        lines.append(
-            "• Подходящих публикаций не найдено."
-        )
-
-    lines.extend([
-        "",
-        "Важно: похожие публикации не доказывают "
-        "достоверность новости. Проверяй первоисточники "
-        "и независимые подтверждения."
-    ])
-
-    await update.message.reply_text(
-        "\n".join(lines),
-        disable_web_page_preview=True
+    await status_message.edit_text(
+        answer,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
     )
 
 
 def main():
     if not TOKEN:
         raise RuntimeError(
-            "Не задан TELEGRAM_BOT_TOKEN"
+            "Не найден TELEGRAM_BOT_TOKEN. "
+            "Добавь токен в GitHub Secrets."
         )
 
-    app = (
+    application = (
         Application.builder()
         .token(TOKEN)
-        .concurrent_updates(8)
+        .concurrent_updates(4)
         .build()
     )
 
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("help", help_command))
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            handle_message
-        )
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message)
     )
 
-    logging.info("NewsCheck bot started")
+    logging.info("NewsCheck запущен")
 
-    app.run_polling()
+    application.run_polling()
 
 
 if __name__ == "__main__":
